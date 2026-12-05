@@ -1,0 +1,725 @@
+
+#pragma once
+#include "pch.h"
+
+#define SURPRISINGLY_DISPENSABLE
+
+// minimal IE host object NOT participating in ref counting.
+class MinimalIeHost:
+    public IOleClientSite,
+    public IOleInPlaceSite,
+    public IOleInPlaceFrame,
+    public IDocHostUIHandler,
+    public IDispatch
+{
+public:
+    HWND m_parent = nullptr;
+    IOleObject* m_oleo = nullptr;
+    IWebBrowser2* m_browser = nullptr;
+    IConnectionPoint* m_cp = nullptr;
+    DWORD m_cookie = 0;
+
+    ////////////////////////////////////////////////////////////////////////////
+
+    MinimalIeHost() = default;
+
+    ~MinimalIeHost()
+    {
+        if (m_cp)
+        {
+            if (m_cookie)
+            {
+                m_cp->Unadvise(m_cookie);
+            }
+            m_cp->Release();
+        }
+        if (m_browser)
+        {
+            m_browser->Release();
+        }
+        if (m_oleo)
+        {
+            m_oleo->Close(OLECLOSE_NOSAVE);
+            m_oleo->SetClientSite(nullptr);
+            m_oleo->Release();
+        }
+    }
+
+    ////////////////////////////////////////////////////////////////////////////
+
+    static void* operator new(size_t size)
+    {
+        return HeapAlloc(
+            GetProcessHeap(),
+            HEAP_ZERO_MEMORY | HEAP_GENERATE_EXCEPTIONS,
+            size
+            );
+    }
+
+    static void operator delete(void* p) noexcept
+    {
+        HeapFree(GetProcessHeap(), 0, p);
+    }
+
+    ////////////////////////////////////////////////////////////////////////////
+
+    static HRESULT dispatch(IDispatch* obj, const wchar_t* name, VARIANT* arg)
+    {
+        DISPID id = 0;
+        LPOLESTR oname = const_cast<LPOLESTR>(name);
+        HRESULT hr = obj->GetIDsOfNames(
+            IID_NULL,
+            &oname,
+            1,
+            LOCALE_USER_DEFAULT,
+            &id
+            );
+        if (SUCCEEDED(hr))
+        {
+            DISPPARAMS params = {};
+            params.cArgs = arg != nullptr ? 1 : 0;
+            params.rgvarg = arg;
+            hr = obj->Invoke(
+                id,
+                IID_NULL,
+                LOCALE_USER_DEFAULT,
+                DISPATCH_METHOD,
+                &params,
+                nullptr,
+                nullptr,
+                nullptr
+                );
+        }
+        return hr;
+    }
+
+    ////////////////////////////////////////////////////////////////////////////
+
+    // Pumps messages until the browser has finished loading.
+    // Returns false if WM_QUIT arrived.
+    bool wait_for_ready()
+    {
+#ifndef SURPRISINGLY_DISPENSABLE
+        for (;;)
+        {
+            READYSTATE state = READYSTATE_UNINITIALIZED;
+            m_browser->get_ReadyState(&state);
+            if (state == READYSTATE_COMPLETE)
+            {
+                return true;
+            }
+            MSG msg;
+            while (PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE))
+            {
+                if (msg.message == WM_QUIT)
+                {
+                    PostQuitMessage(static_cast<int>(msg.wParam));
+                    return false;
+                }
+                TranslateMessage(&msg);
+                DispatchMessage(&msg);
+            }
+            Sleep(1);
+        }
+#else
+        return true;
+#endif
+    }
+
+    ////////////////////////////////////////////////////////////////////////////
+
+    bool write_html(const char* utf8, int u8len)
+    {
+        int len = MultiByteToWideChar(CP_UTF8, 0, utf8, u8len, nullptr, 0);
+        if (len <= 0)
+        {
+            return false;
+        }
+
+        VARIANT empty;
+        VariantInit(&empty);
+        BSTR url = SysAllocString(L"about:blank");
+        HRESULT hr = m_browser->Navigate(url, &empty, &empty, &empty, &empty);
+        SysFreeString(url);
+        if (FAILED(hr) || !wait_for_ready())
+        {
+            return false;
+        }
+
+        IDispatch* disp = nullptr;
+        if (FAILED(m_browser->get_Document(&disp)) || disp == nullptr)
+        {
+            return false;
+        }
+
+        VARIANT arg;
+        VariantInit(&arg);
+        arg.vt = VT_BSTR;
+        arg.bstrVal = SysAllocStringLen(nullptr, len - 1);
+        if (arg.bstrVal == nullptr)
+        {
+            disp->Release();
+            return false;
+        }
+        MultiByteToWideChar(CP_UTF8, 0, utf8, u8len, arg.bstrVal, len);
+
+        // Late-bound calls to the HTML document (avoids needing mshtml.h).
+        hr = dispatch(disp, L"write", &arg);
+        if (SUCCEEDED(hr))
+        {
+            hr = dispatch(disp, L"close", nullptr);
+        }
+        VariantClear(&arg);
+        disp->Release();
+        return SUCCEEDED(hr);
+    }
+
+    ////////////////////////////////////////////////////////////////////////////
+
+    void resize_browser(HWND parent)
+    {
+        if (m_oleo == nullptr)
+        {
+            return;
+        }
+        IOleInPlaceObject* inPlace = nullptr;
+        HRESULT hr = m_oleo->QueryInterface(IID_PPV_ARGS(&inPlace));
+        if (SUCCEEDED(hr))
+        {
+            RECT rc;
+            GetClientRect(parent, &rc);
+            inPlace->SetObjectRects(&rc, &rc);
+            inPlace->Release();
+        }
+    }
+
+    ////////////////////////////////////////////////////////////////////////////
+
+    void pass_on_focus(HWND parent)
+    {
+        if (m_oleo != nullptr)
+        {
+            RECT rc;
+            GetClientRect(parent, &rc);
+            m_oleo->DoVerb(
+                OLEIVERB_UIACTIVATE,
+                nullptr,
+                this,
+                0,
+                parent,
+                &rc
+                );
+        }
+    }
+
+    ////////////////////////////////////////////////////////////////////////////
+
+    void connect_events()
+    {
+        IConnectionPointContainer* cpc = nullptr;
+        HRESULT hr = m_browser->QueryInterface(IID_PPV_ARGS(&cpc));
+        if (SUCCEEDED(hr))
+        {
+            hr = cpc->FindConnectionPoint(DIID_DWebBrowserEvents2, &m_cp);
+            if (SUCCEEDED(hr))
+            {
+                hr = m_cp->Advise(static_cast<IDispatch*>(this), &m_cookie);
+                if (FAILED(hr))
+                {
+                    m_cookie = 0;
+                }
+            }
+            cpc->Release();
+        }
+    }
+
+    ////////////////////////////////////////////////////////////////////////////
+
+    bool create_browser(HWND parent)
+    {
+        m_parent = parent;
+        HRESULT hr = CoCreateInstance(
+            CLSID_WebBrowser,
+            nullptr,
+            CLSCTX_INPROC_SERVER,
+            IID_PPV_ARGS(&m_oleo)
+            );
+        if (FAILED(hr))
+        {
+            TRACE("CreateInstance failed: %08x\n", hr);
+            return false;
+        }
+
+#ifndef SURPRISINGLY_DISPENSABLE
+        IPersistStreamInit* psi = nullptr;
+        hr = m_oleo->QueryInterface(IID_PPV_ARGS(&psi));
+        if (SUCCEEDED(hr))
+        {
+            psi->InitNew();
+            psi->Release();
+        }
+#endif
+
+        m_oleo->SetClientSite(this);
+
+#ifndef SURPRISINGLY_DISPENSABLE
+        OleSetContainedObject(m_oleo, TRUE);
+#endif
+
+        RECT rc;
+        GetClientRect(parent, &rc);
+        hr = m_oleo->DoVerb(
+            OLEIVERB_INPLACEACTIVATE,
+            nullptr,
+            this,
+            0,
+            parent,
+            &rc
+            );
+        if (FAILED(hr))
+        {
+            return false;
+        }
+        hr = m_oleo->QueryInterface(IID_PPV_ARGS(&m_browser));
+        if (FAILED(hr))
+        {
+            return false;
+        }
+        m_browser->put_Silent(VARIANT_TRUE);
+        connect_events();
+        resize_browser(parent);
+        return true;
+    }
+
+    ////////////////////////////////////////////////////////////////////////////
+
+    // IUnknown
+    STDMETHODIMP QueryInterface(REFIID id, void** ppv) override
+    {
+        *ppv = nullptr;
+        if (id == IID_IUnknown || id == IID_IOleClientSite)
+        {
+            *ppv = static_cast<IOleClientSite*>(this);
+        }
+        else if (id == IID_IOleWindow || id == IID_IOleInPlaceSite)
+        {
+            *ppv = static_cast<IOleInPlaceSite*>(this);
+        }
+        else if (id == IID_IOleInPlaceUIWindow || id == IID_IOleInPlaceFrame)
+        {
+            *ppv = static_cast<IOleInPlaceFrame*>(this);
+        }
+        else if (id == IID_IDocHostUIHandler)
+        {
+            *ppv = static_cast<IDocHostUIHandler*>(this);
+        }
+        else if (id == IID_IDispatch || id == DIID_DWebBrowserEvents2)
+        {
+            *ppv = static_cast<IDispatch*>(this);
+        }
+        if (*ppv == nullptr)
+        {
+            return E_NOINTERFACE;
+        }
+        AddRef();
+        return S_OK;
+    }
+
+    STDMETHODIMP_(ULONG) AddRef() override
+    {
+        return 1;
+    }
+
+    STDMETHODIMP_(ULONG) Release() override
+    {
+        return 1;
+    }
+
+    ////////////////////////////////////////////////////////////////////////////
+
+    // IOleClientSite
+    STDMETHODIMP SaveObject() override
+    {
+        return E_NOTIMPL;
+    }
+
+    STDMETHODIMP GetMoniker(DWORD, DWORD, IMoniker**) override
+    {
+        return E_NOTIMPL;
+    }
+
+    STDMETHODIMP GetContainer(IOleContainer** pp) override
+    {
+        *pp = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    STDMETHODIMP ShowObject() override
+    {
+        return S_OK;
+    }
+
+    STDMETHODIMP OnShowWindow(BOOL) override
+    {
+        return S_OK;
+    }
+
+    STDMETHODIMP RequestNewObjectLayout() override
+    {
+        return E_NOTIMPL;
+    }
+
+    ////////////////////////////////////////////////////////////////////////////
+
+    // IOleWindow (shared by IOleInPlaceSite and IOleInPlaceFrame)
+    STDMETHODIMP GetWindow(HWND* phwnd) override
+    {
+        *phwnd = m_parent;
+        return S_OK;
+    }
+
+    STDMETHODIMP ContextSensitiveHelp(BOOL) override
+    {
+        return E_NOTIMPL;
+    }
+
+    ////////////////////////////////////////////////////////////////////////////
+
+    // IOleInPlaceSite
+    STDMETHODIMP CanInPlaceActivate() override
+    {
+        return S_OK;
+    }
+
+    STDMETHODIMP OnInPlaceActivate() override
+    {
+        return S_OK;
+    }
+
+    STDMETHODIMP OnUIActivate() override
+    {
+        return S_OK;
+    }
+
+    STDMETHODIMP GetWindowContext(
+        IOleInPlaceFrame** ppFrame,
+        IOleInPlaceUIWindow** ppDoc,
+        LPRECT prcPos,
+        LPRECT prcClip,
+        LPOLEINPLACEFRAMEINFO pInfo) override
+    {
+        *ppFrame = static_cast<IOleInPlaceFrame*>(this);
+        AddRef();
+        *ppDoc = nullptr;
+        GetClientRect(m_parent, prcPos);
+        *prcClip = *prcPos;
+        pInfo->cb = sizeof(OLEINPLACEFRAMEINFO);
+        pInfo->fMDIApp = FALSE;
+        pInfo->hwndFrame = m_parent;
+        pInfo->haccel = nullptr;
+        pInfo->cAccelEntries = 0;
+        return S_OK;
+    }
+
+    STDMETHODIMP Scroll(SIZE) override
+    {
+        return E_NOTIMPL;
+    }
+
+    STDMETHODIMP OnUIDeactivate(BOOL) override
+    {
+        return S_OK;
+    }
+
+    STDMETHODIMP OnInPlaceDeactivate() override
+    {
+        return S_OK;
+    }
+
+    STDMETHODIMP DiscardUndoState() override
+    {
+        return E_NOTIMPL;
+    }
+
+    STDMETHODIMP DeactivateAndUndo() override
+    {
+        return E_NOTIMPL;
+    }
+
+    STDMETHODIMP OnPosRectChange(LPCRECT) override
+    {
+        return S_OK;
+    }
+
+    ////////////////////////////////////////////////////////////////////////////
+
+    // IOleInPlaceUIWindow / IOleInPlaceFrame
+    STDMETHODIMP GetBorder(LPRECT) override
+    {
+        return E_NOTIMPL;
+    }
+
+    STDMETHODIMP RequestBorderSpace(LPCBORDERWIDTHS) override
+    {
+        return E_NOTIMPL;
+    }
+
+    STDMETHODIMP SetBorderSpace(LPCBORDERWIDTHS) override
+    {
+        return E_NOTIMPL;
+    }
+
+    STDMETHODIMP SetActiveObject(
+        IOleInPlaceActiveObject*,
+        LPCOLESTR) override
+    {
+        return S_OK;
+    }
+
+    STDMETHODIMP InsertMenus(HMENU, LPOLEMENUGROUPWIDTHS) override
+    {
+        return E_NOTIMPL;
+    }
+
+    STDMETHODIMP SetMenu(HMENU, HOLEMENU, HWND) override
+    {
+        return E_NOTIMPL;
+    }
+
+    STDMETHODIMP RemoveMenus(HMENU) override
+    {
+        return E_NOTIMPL;
+    }
+
+    STDMETHODIMP SetStatusText(LPCOLESTR) override
+    {
+        return S_OK;
+    }
+
+    // Also satisfies IDocHostUIHandler::EnableModeless
+    STDMETHODIMP EnableModeless(BOOL) override
+    {
+        return S_OK;
+    }
+
+    STDMETHODIMP TranslateAccelerator(LPMSG, WORD) override
+    {
+        return E_NOTIMPL;
+    }
+
+    ////////////////////////////////////////////////////////////////////////////
+
+    // IDocHostUIHandler
+    STDMETHODIMP ShowContextMenu(
+        DWORD,
+        POINT*,
+        IUnknown*,
+        IDispatch*) override
+    {
+        return S_OK; // suppresses the menu
+    }
+
+    STDMETHODIMP GetHostInfo(DOCHOSTUIINFO* pInfo) override
+    {
+        pInfo->cbSize = sizeof(DOCHOSTUIINFO);
+        pInfo->dwFlags = DOCHOSTUIFLAG_NO3DBORDER |
+                         DOCHOSTUIFLAG_THEME |
+                         DOCHOSTUIFLAG_DPI_AWARE |
+                         DOCHOSTUIFLAG_DISABLE_HELP_MENU;
+        pInfo->dwDoubleClick = DOCHOSTUIDBLCLK_DEFAULT;
+        return S_OK;
+    }
+
+    STDMETHODIMP ShowUI(
+        DWORD,
+        IOleInPlaceActiveObject*,
+        IOleCommandTarget*,
+        IOleInPlaceFrame*,
+        IOleInPlaceUIWindow*) override
+    {
+        return S_OK;
+    }
+
+    STDMETHODIMP HideUI() override
+    {
+        return S_OK;
+    }
+
+    STDMETHODIMP UpdateUI() override
+    {
+        return S_OK;
+    }
+
+    STDMETHODIMP OnDocWindowActivate(BOOL) override
+    {
+        return S_OK;
+    }
+
+    STDMETHODIMP OnFrameWindowActivate(BOOL) override
+    {
+        return S_OK;
+    }
+
+    STDMETHODIMP ResizeBorder(
+        LPCRECT,
+        IOleInPlaceUIWindow*,
+        BOOL) override
+    {
+        return S_OK;
+    }
+
+    STDMETHODIMP TranslateAccelerator(
+        LPMSG,
+        const GUID*,
+        DWORD) override
+    {
+        return S_FALSE;
+    }
+
+    STDMETHODIMP GetOptionKeyPath(LPOLESTR*, DWORD) override
+    {
+        return E_NOTIMPL;
+    }
+
+    STDMETHODIMP GetDropTarget(IDropTarget*, IDropTarget**) override
+    {
+        return E_NOTIMPL;
+    }
+
+    STDMETHODIMP GetExternal(IDispatch** pp) override
+    {
+        *pp = nullptr;
+        return E_NOTIMPL;
+    }
+
+    STDMETHODIMP TranslateUrl(DWORD, OLECHAR*, OLECHAR** pp) override
+    {
+        *pp = nullptr;
+        return E_NOTIMPL;
+    }
+
+    STDMETHODIMP FilterDataObject(IDataObject*, IDataObject** pp) override
+    {
+        *pp = nullptr;
+        return E_NOTIMPL;
+    }
+
+    ////////////////////////////////////////////////////////////////////////////
+
+    // Link handling (DWebBrowserEvents2 sink)
+
+    static bool is_safe_scheme(const wchar_t* u)
+    {
+        return _wcsnicmp(u, L"http://", 7) == 0 ||
+               _wcsnicmp(u, L"https://", 8) == 0 ||
+               _wcsnicmp(u, L"mailto:", 7) == 0;
+    }
+
+    void open_externally(const wchar_t* url)
+    {
+        if (url != nullptr && is_safe_scheme(url))
+        {
+            ShellExecuteW(
+                m_parent,
+                L"open",
+                url,
+                nullptr,
+                nullptr,
+                SW_SHOWNORMAL
+                );
+        }
+    }
+
+    static const wchar_t* variant_to_string(const VARIANT* v)
+    {
+        if (v->vt == (VT_BYREF | VT_VARIANT) && v->pvarVal != nullptr)
+        {
+            v = v->pvarVal;
+        }
+        if (v->vt == VT_BSTR)
+        {
+            return v->bstrVal;
+        }
+        if (v->vt == (VT_BYREF | VT_BSTR) && v->pbstrVal != nullptr)
+        {
+            return *v->pbstrVal;
+        }
+        return nullptr;
+    }
+
+    static VARIANT_BOOL* variant_to_cancel(const VARIANT* v)
+    {
+        if (v->vt == (VT_BYREF | VT_BOOL))
+        {
+            return v->pboolVal;
+        }
+        return nullptr;
+    }
+
+    ////////////////////////////////////////////////////////////////////////////
+
+    // IDispatch (event sink only)
+
+    STDMETHODIMP GetTypeInfoCount(UINT* n) override
+    {
+        *n = 0;
+        return S_OK;
+    }
+
+    STDMETHODIMP GetTypeInfo(UINT, LCID, ITypeInfo**) override
+    {
+        return E_NOTIMPL;
+    }
+
+    STDMETHODIMP GetIDsOfNames(REFIID, LPOLESTR*, UINT, LCID, DISPID*) override
+    {
+        return E_NOTIMPL;
+    }
+
+    STDMETHODIMP Invoke(
+        DISPID dispid,
+        REFIID,
+        LCID,
+        WORD,
+        DISPPARAMS* p,
+        VARIANT*,
+        EXCEPINFO*,
+        UINT*) override
+    {
+        switch (dispid)
+        {
+        case DISPID_BEFORENAVIGATE2:
+            // Arguments arrive in reverse order:
+            // [6]=pDisp [5]=URL [4]=Flags [3]=TargetFrameName
+            // [2]=PostData [1]=Headers [0]=Cancel
+            if (p != nullptr && p->cArgs == 7)
+            {
+                const wchar_t* url = variant_to_string(&p->rgvarg[5]);
+                VARIANT_BOOL* cancel = variant_to_cancel(&p->rgvarg[0]);
+                if (url != nullptr &&
+                    cancel != nullptr &&
+                    wcsncmp(url, L"about:blank", 11) != 0)
+                {
+                    *cancel = VARIANT_TRUE;
+                    open_externally(url);
+                }
+            }
+            break;
+
+        case DISPID_NEWWINDOW3:
+            // [4]=ppDisp [3]=Cancel [2]=Flags [1]=UrlContext [0]=Url
+            // Fires for target="_blank" links and Shift/Ctrl-clicks.
+            if (p != nullptr && p->cArgs == 5)
+            {
+                VARIANT_BOOL* cancel = variant_to_cancel(&p->rgvarg[3]);
+                if (cancel != nullptr)
+                {
+                    *cancel = VARIANT_TRUE;
+                    open_externally(variant_to_string(&p->rgvarg[0]));
+                }
+            }
+            break;
+        }
+        return S_OK;
+    }
+};
