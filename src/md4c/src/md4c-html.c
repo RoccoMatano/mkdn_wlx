@@ -206,6 +206,9 @@ static void
 render_entity(MD_HTML* r, const MD_CHAR* text, MD_SIZE size,
               void (*fn_append)(MD_HTML*, const MD_CHAR*, MD_SIZE))
 {
+#if defined (MD4C_VERBATIM_ENTITIES)
+    render_verbatim(r, text, size);
+#else
     if(r->flags & MD_HTML_FLAG_VERBATIM_ENTITIES) {
         render_verbatim(r, text, size);
         return;
@@ -243,6 +246,7 @@ render_entity(MD_HTML* r, const MD_CHAR* text, MD_SIZE size,
     }
 
     fn_append(r, text, size);
+#endif
 }
 
 static void
@@ -606,6 +610,7 @@ text_callback(MD_TEXTTYPE type, const MD_CHAR* text, MD_SIZE size, void* userdat
     return 0;
 }
 
+#if !defined(MD4C_SUPPRESS_LOG)
 static void
 debug_log_callback(const char* msg, void* userdata)
 {
@@ -613,6 +618,7 @@ debug_log_callback(const char* msg, void* userdata)
     if(r->flags & MD_HTML_FLAG_DEBUG)
         fprintf(stderr, "MD4C: %s\n", msg);
 }
+#endif
 
 int
 md_html(const MD_CHAR* input, MD_SIZE input_size,
@@ -630,7 +636,11 @@ md_html(const MD_CHAR* input, MD_SIZE input_size,
         enter_span_callback,
         leave_span_callback,
         text_callback,
+#if !defined(MD4C_SUPPRESS_LOG)
         debug_log_callback,
+#else
+        NULL,
+#endif
         NULL
     };
 

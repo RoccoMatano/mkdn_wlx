@@ -62,11 +62,15 @@
 #define MAX(a,b)            ((a) > (b) ? (a) : (b))
 #define MIN(a,b)            ((a) < (b) ? (a) : (b))
 
+#if !defined(MD4C_SUPPRESS_LOG)
 #define MD_LOG(msg)                                                     \
     do {                                                                \
         if(ctx->parser.debug_log != NULL)                               \
             ctx->parser.debug_log((msg), ctx->userdata);                \
     } while(0)
+#else
+#define MD_LOG(msg) (void)(msg)
+#endif
 
 #ifdef DEBUG
     #define MD_ASSERT(cond)                                             \
