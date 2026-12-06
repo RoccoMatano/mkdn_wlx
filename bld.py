@@ -11,6 +11,7 @@ env = msvc_env.MsvcEnvironment()
 env.set_build_dir("src", "build")
 env.Append(CPPPATH=[".", "md4c/src"])
 env.Append(CPPDEFINES=["_NO_CRT_STDIO_INLINE", "_CRT_SECURE_NO_WARNINGS"])
+#env.Append(CPPDEFINES=["ACTIVATE_TRACES"])
 
 #-------------------------------------------------------------------------------
 

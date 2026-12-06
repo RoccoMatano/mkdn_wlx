@@ -19,12 +19,18 @@ public:
     IConnectionPoint* m_cp = nullptr;
     DWORD m_cookie = 0;
 
+    // Keyboard handling
+    IOleInPlaceActiveObject* m_active = nullptr;
+    HWND m_ieServer = nullptr;
+    WNDPROC m_origProc = nullptr;
+
     ////////////////////////////////////////////////////////////////////////////
 
     MinimalIeHost() = default;
 
     ~MinimalIeHost()
     {
+        unhook_ie_server();
         if (m_cp)
         {
             if (m_cookie)
@@ -171,6 +177,10 @@ public:
         }
         VariantClear(&arg);
         disp->Release();
+
+        // now it's time to hook the IE server window
+        hook_ie_server();
+
         return SUCCEEDED(hr);
     }
 
@@ -289,6 +299,146 @@ public:
         connect_events();
         resize_browser(parent);
         return true;
+    }
+
+    ////////////////////////////////////////////////////////////////////////////
+
+    // keyboard handling
+
+    static const wchar_t* prop_name()
+    {
+        return L"MinimalIeHost";
+    }
+
+    static BOOL CALLBACK find_server(HWND hwnd, LPARAM lp)
+    {
+        wchar_t cls[32];
+        if (GetClassName(hwnd, cls, 32))
+        {
+            if (wcscmp(cls, L"Internet Explorer_Server") == 0)
+            {
+                *reinterpret_cast<HWND*>(lp) = hwnd;
+                return FALSE;
+            }
+        }
+        return TRUE;
+    }
+
+    void hook_ie_server()
+    {
+        if (m_ieServer != nullptr)
+        {
+            return;
+        }
+        HWND ie = nullptr;
+        EnumChildWindows(m_parent, find_server, reinterpret_cast<LPARAM>(&ie));
+        if (ie == nullptr)
+        {
+            return;
+        }
+        if (m_active == nullptr)
+        {
+            m_browser->QueryInterface(IID_PPV_ARGS(&m_active));
+        }
+        SetProp(ie, prop_name(), this);
+        auto new_proc = reinterpret_cast<LONG_PTR>(ie_subclass_proc);
+        auto orig = SetWindowLongPtr(ie, GWLP_WNDPROC, new_proc);
+        m_origProc = reinterpret_cast<WNDPROC>(orig);
+        m_ieServer = ie;
+        TRACE("hooked %p\n", ie);
+    }
+
+    void unhook_ie_server()
+    {
+        if (m_ieServer != nullptr && IsWindow(m_ieServer))
+        {
+            auto curr_proc = GetWindowLongPtr(m_ieServer, GWLP_WNDPROC);
+            auto our_proc = reinterpret_cast<LONG_PTR>(ie_subclass_proc);
+            if (curr_proc == our_proc)
+            {
+                auto orig_proc = reinterpret_cast<LONG_PTR>(m_origProc);
+                TRACE("unhook\n");
+                SetWindowLongPtr(m_ieServer, GWLP_WNDPROC, orig_proc);
+                RemoveProp(m_ieServer, prop_name());
+            }
+        }
+        m_ieServer = nullptr;
+        m_origProc = nullptr;
+        if (m_active != nullptr)
+        {
+            m_active->Release();
+            m_active = nullptr;
+        }
+    }
+
+    // Returns true if the key was consumed.
+    bool handle_key(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+    {
+        const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+
+        // Esc, N, P and 1..9 are Total Commander lister keys.
+        const bool is_lister_key = (
+            wp == VK_ESCAPE ||
+            wp == 'N' ||
+            wp == 'P' ||
+            (wp >= '1' && wp <= '9')
+            );
+        if (!ctrl && !alt && is_lister_key)
+        {
+            HWND lister = GetAncestor(m_parent, GA_ROOT);
+            if (lister != nullptr)
+            {
+                TRACE("post msg to lister\n");
+                PostMessage(lister, WM_KEYDOWN, wp, lp);
+            }
+            return true;
+        }
+
+        // Let MSHTML handle Ctrl+A, Ctrl+C, Tab, ...
+        if (m_active != nullptr)
+        {
+            const DWORD pos = GetMessagePos();
+            MSG m = {
+                hwnd,
+                msg,
+                wp,
+                lp,
+                DWORD(GetMessageTime()),
+                {SHORT(LOWORD(pos)), SHORT(HIWORD(pos))}
+                };
+            TRACE("hook trying TranslateAccelerator\n");
+            const HRESULT hr = m_active->TranslateAccelerator(&m);
+            return hr == S_OK;
+        }
+        return false;
+    }
+
+    static LRESULT CALLBACK
+    ie_subclass_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+    {
+        auto* self = static_cast<MinimalIeHost*>(GetProp(hwnd, prop_name()));
+        if (self == nullptr || self->m_origProc == nullptr)
+        {
+            return DefWindowProc(hwnd, msg, wp, lp);
+        }
+
+        if (msg == WM_NCDESTROY)
+        {
+            auto orig = self->m_origProc;
+            auto lp_orig = reinterpret_cast<LONG_PTR>(orig);
+            SetWindowLongPtr(hwnd, GWLP_WNDPROC, lp_orig);
+            RemoveProp(hwnd, prop_name());
+            self->m_ieServer = nullptr;
+            self->m_origProc = nullptr;
+            return CallWindowProc(orig, hwnd, msg, wp, lp);
+        }
+
+        if (msg == WM_KEYDOWN && self->handle_key(hwnd, msg, wp, lp))
+        {
+            return 0;
+        }
+        return CallWindowProc(self->m_origProc, hwnd, msg, wp, lp);
     }
 
     ////////////////////////////////////////////////////////////////////////////
@@ -619,7 +769,7 @@ public:
     {
         if (url != nullptr && is_safe_scheme(url))
         {
-            ShellExecuteW(
+            ShellExecute(
                 m_parent,
                 L"open",
                 url,
