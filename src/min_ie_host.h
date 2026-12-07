@@ -19,10 +19,15 @@ public:
     IConnectionPoint* m_cp = nullptr;
     DWORD m_cookie = 0;
 
-    // Keyboard handling
+    // keyboard handling
     IOleInPlaceActiveObject* m_active = nullptr;
     HWND m_ieServer = nullptr;
     WNDPROC m_origProc = nullptr;
+
+    // searching
+    IDispatch* m_find_range = nullptr;
+    BSTR m_find_text = nullptr;
+    long m_find_flags = 0;
 
     ////////////////////////////////////////////////////////////////////////////
 
@@ -30,6 +35,7 @@ public:
 
     ~MinimalIeHost()
     {
+        clear_find();
         unhook_ie_server();
         if (m_cp)
         {
@@ -69,8 +75,19 @@ public:
 
     ////////////////////////////////////////////////////////////////////////////
 
-    static HRESULT dispatch(IDispatch* obj, const wchar_t* name, VARIANT* arg)
+    static HRESULT dispatch(
+        IDispatch* obj,
+        const wchar_t* name,
+        WORD flags,
+        VARIANT* args,
+        UINT nargs,
+        VARIANT* result
+        )
     {
+        if (nargs > 4)
+        {
+            return E_INVALIDARG;
+        }
         DISPID id = 0;
         LPOLESTR oname = const_cast<LPOLESTR>(name);
         HRESULT hr = obj->GetIDsOfNames(
@@ -80,23 +97,53 @@ public:
             LOCALE_USER_DEFAULT,
             &id
             );
-        if (SUCCEEDED(hr))
+        if (FAILED(hr))
         {
-            DISPPARAMS params = {};
-            params.cArgs = arg != nullptr ? 1 : 0;
-            params.rgvarg = arg;
-            hr = obj->Invoke(
-                id,
-                IID_NULL,
-                LOCALE_USER_DEFAULT,
-                DISPATCH_METHOD,
-                &params,
-                nullptr,
-                nullptr,
-                nullptr
-                );
+            return hr;
         }
-        return hr;
+        VARIANT rev[4];     // IDispatch wants the arguments in reverse order
+        for (UINT i = 0; i < nargs; ++i)
+        {
+            rev[i] = args[nargs - 1 - i];
+        }
+        DISPPARAMS params = {};
+        params.cArgs = nargs;
+        params.rgvarg = nargs != 0 ? rev : nullptr;
+        return obj->Invoke(
+            id,
+            IID_NULL,
+            LOCALE_USER_DEFAULT,
+            flags,
+            &params,
+            result,
+            nullptr,
+            nullptr
+            );
+    }
+
+    static HRESULT dispatch(IDispatch* obj, const wchar_t* name, VARIANT* arg)
+    {
+        return dispatch(obj, name, DISPATCH_METHOD, arg, arg ? 1 : 0, nullptr);
+    }
+
+    static IDispatch* dispatch(IDispatch* obj, const wchar_t* name, WORD flags)
+    {
+        VARIANT res;
+        VariantInit(&res);
+        IDispatch* out = nullptr;
+        bool succ = (
+            SUCCEEDED(dispatch(obj, name, flags, nullptr, 0, &res)) &&
+            res.vt == VT_DISPATCH &&
+            res.pdispVal != nullptr
+            );
+
+        if (succ)
+        {
+            out = res.pdispVal;
+            out->AddRef();
+        }
+        VariantClear(&res);
+        return out;
     }
 
     ////////////////////////////////////////////////////////////////////////////
@@ -141,6 +188,7 @@ public:
         {
             return false;
         }
+        clear_find();
 
         VARIANT empty;
         VariantInit(&empty);
@@ -182,6 +230,154 @@ public:
         hook_ie_server();
 
         return SUCCEEDED(hr);
+    }
+
+    void clear_find()
+    {
+        if (m_find_range)
+        {
+            m_find_range->Release();
+            m_find_range = nullptr;
+        }
+        if (m_find_text)
+        {
+            SysFreeString(m_find_text);
+            m_find_text = nullptr;
+        }
+    }
+
+    IDispatch* create_body_range()
+    {
+        if (m_browser == nullptr)
+        {
+            return nullptr;
+        }
+        IDispatch* doc = nullptr;
+        if (FAILED(m_browser->get_Document(&doc)) || doc == nullptr)
+        {
+            return nullptr;
+        }
+        auto* body = dispatch(doc, L"body", DISPATCH_PROPERTYGET);
+        doc->Release();
+        if (body == nullptr)
+        {
+            return nullptr;
+        }
+        auto* range = dispatch(body, L"createTextRange", DISPATCH_METHOD);
+        body->Release();
+        return range;
+    }
+
+    bool search_in(IDispatch* range)
+    {
+        VARIANT args[3];
+        for (VARIANT& a : args)
+        {
+            VariantInit(&a);
+        }
+        args[0].vt = VT_BSTR;           // not owned by the VARIANT: no clear
+        args[0].bstrVal = m_find_text;
+        args[1].vt = VT_I4;             // large count: search to the end
+        args[1].lVal = INT_MAX;
+        args[2].vt = VT_I4;
+        args[2].lVal = m_find_flags;
+
+        VARIANT res;
+        VariantInit(&res);
+        HRESULT hr = dispatch(range, L"findText", DISPATCH_METHOD, args, 3, &res);
+        const bool found = (
+            SUCCEEDED(hr) &&
+            res.vt == VT_BOOL &&
+            res.boolVal != VARIANT_FALSE
+            );
+        VariantClear(&res);
+
+        if (found)
+        {
+            dispatch(range, L"select", DISPATCH_METHOD, nullptr, 0, nullptr);
+            VARIANT top;
+            VariantInit(&top);
+            top.vt = VT_BOOL;
+            top.boolVal = VARIANT_TRUE;
+            dispatch(range, L"scrollIntoView", DISPATCH_METHOD, &top, 1, nullptr);
+        }
+        return found;
+    }
+
+    void find_text(const wchar_t* text, bool match_case, bool whole_words)
+    {
+        clear_find();
+        if (!m_browser || !text || text[0] == L'\0')
+        {
+            return;
+        }
+
+        m_find_flags = 0;
+        if (whole_words)
+        {
+            m_find_flags |= 2;
+        }
+        if (match_case)
+        {
+            m_find_flags |= 4;
+        }
+        m_find_text = SysAllocString(text);
+        if (m_find_text == nullptr)
+        {
+            return;
+        }
+
+        IDispatch* range = create_body_range();
+        if (range == nullptr)
+        {
+            clear_find();
+            return;
+        }
+        if (search_in(range))
+        {
+            m_find_range = range;   // remember the position of the match
+        }
+        else
+        {
+            range->Release();
+        }
+    }
+
+    void find_next()
+    {
+        if (!m_find_text)
+        {
+            return;
+        }
+        if (m_find_range)
+        {
+            VARIANT toEnd;              // collapse(false): continue at its end
+            VariantInit(&toEnd);
+            toEnd.vt = VT_BOOL;
+            toEnd.boolVal = VARIANT_FALSE;
+            dispatch(m_find_range, L"collapse", DISPATCH_METHOD, &toEnd, 1, nullptr);
+            if (search_in(m_find_range))
+            {
+                return;
+            }
+        }
+        // No match yet or end reached: (re)start from the top.
+        IDispatch* range = create_body_range();
+        if (!range)
+        {
+            return;
+        }
+        if (search_in(range))
+        {
+            if (m_find_range)
+            {
+                m_find_range->Release();
+            }
+            m_find_range = range;
+            return;
+        }
+        range->Release();
+        return;
     }
 
     ////////////////////////////////////////////////////////////////////////////
@@ -382,7 +578,8 @@ public:
             wp == VK_ESCAPE ||
             wp == 'N' ||
             wp == 'P' ||
-            (wp >= '1' && wp <= '9')
+            (wp >= '1' && wp <= '9') ||
+            (wp >= VK_F2 && wp <= VK_F7)
             );
         if (!ctrl && !alt && is_lister_key)
         {

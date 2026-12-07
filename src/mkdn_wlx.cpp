@@ -152,3 +152,25 @@ PLUGIN_API void WINAPI ListCloseWindow(HWND list_wnd)
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+
+PLUGIN_API INT WINAPI ListSearchTextW(HWND plugin, PCWSTR search, INT flags)
+{
+    const auto ptr = GetWindowLongPtr(plugin, GWLP_USERDATA);
+    auto host = reinterpret_cast<MinimalIeHost*>(ptr);
+    if (host)
+    {
+        if (flags & lcs_findfirst)
+        {
+            const bool match_case = flags & lcs_matchcase;
+            const bool whole_words = flags & lcs_wholewords;
+            host->find_text(search, match_case, whole_words);
+        }
+        else
+        {
+            host->find_next();
+        }
+    }
+    return LISTPLUGIN_OK;
+}
+
+////////////////////////////////////////////////////////////////////////////////
