@@ -18,7 +18,7 @@ body {
   padding: 45px;
   color: #1f2328;
   background: #ffffff;
-  font: 16px/1.5 "Segoe UI", Arial, sans-serif;
+  font: 18px/1.5 "Segoe UI", Arial, sans-serif;
   overflow-wrap: break-word;
 }
 @media (max-width: 767px) {
